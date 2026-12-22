@@ -1,10 +1,13 @@
 #include "nigiri/rt/rt_timetable.h"
 
 #include <algorithm>
+#include <iterator>
 #include <span>
+#include <string>
 #include <utility>
 
 #include "utl/enumerate.h"
+#include "utl/helpers/algorithm.h"
 #include "utl/overloaded.h"
 #include "utl/timer.h"
 #include "utl/verify.h"
@@ -170,6 +173,100 @@ rt_transport_idx_t rt_timetable::add_rt_transport(
   return rt_transport_idx_t{rt_t_idx};
 }
 
+void rt_timetable::split_transport(source_idx_t const src,
+                                   timetable const& tt,
+                                   transport const t,
+                                   stop_idx_t const from) {
+  if (resolve_rt(t) == rt_transport_idx_t::invalid()) {
+    add_rt_transport(src, tt, t);
+  }
+  auto const first = resolve_rt(t);
+  auto const n_stops =
+      static_cast<stop_idx_t>(rt_transport_location_seq_[first].size());
+  utl::verify(from != 0U && from + 1U < n_stops,
+              "split_transport: invalid stop {} (n_stops={})", from, n_stops);
+
+  auto& segments = vehicle_segments_[t];
+  if (segments.empty()) {
+    segments.push_back({{stop_idx_t{0U}, n_stops}, first});
+  }
+  auto const next = utl::find_if(segments, [&](vehicle_segment const& s) {
+    return s.stops_.from_ > from;
+  });
+  auto const old = std::prev(next);
+  if (old->stops_.from_ == from) {
+    return;
+  }
+
+  // static_trip_lookup_ keeps the first vehicle's RT transport.
+  auto const old_rt = old->rt_;
+  auto const new_rt = add_rt_transport(src, tt, t);
+  auto const new_stops = interval{from, old->stops_.to_};
+  old->stops_.to_ = static_cast<stop_idx_t>(from + 1U);
+  segments.insert(next, {new_stops, new_rt});
+
+  auto old_seq = rt_transport_location_seq_[old_rt];
+  auto new_seq = rt_transport_location_seq_[new_rt];
+  auto const close = [](stop::value_type& s) {
+    s = stop{stop{s}.location_idx(), false, false, false, false}.value();
+  };
+  for (auto i = stop_idx_t{0U}; i != n_stops; ++i) {
+    if (!new_stops.contains(i)) {
+      close(new_seq[i]);
+      continue;
+    }
+    new_seq[i] = old_seq[i];
+    auto const l = stop{new_seq[i]}.location_idx();
+    auto rt_transports = location_rt_transports_[l];
+    if (utl::find(rt_transports, new_rt) == end(rt_transports)) {
+      rt_transports.push_back(new_rt);
+    }
+    if (i != from) {
+      close(old_seq[i]);
+    }
+  }
+
+  auto const copy_event = [&](stop_idx_t const i, event_type const ev) {
+    auto const ev_idx = event_idx(new_rt, i, ev);
+    rt_transport_stop_times_[new_rt][ev_idx] =
+        rt_transport_stop_times_[old_rt][ev_idx];
+    rt_transport_data_states_[new_rt][ev_idx] =
+        rt_transport_data_states_[old_rt][ev_idx];
+    if (auto const track = get_track(old_rt, i, ev); track.has_value()) {
+      set_track(new_rt, i, ev, std::string{*track});
+    }
+  };
+  for (auto i = new_stops.from_; i + 1U < new_stops.to_; ++i) {
+    copy_event(i, event_type::kDep);
+    copy_event(static_cast<stop_idx_t>(i + 1U), event_type::kArr);
+  }
+}
+
+interval<stop_idx_t> rt_timetable::active_stops(
+    rt_transport_idx_t const rt_t) const {
+  if (!vehicle_segments_.empty()) {
+    auto const it = vehicle_segments_.find(resolve_static(rt_t));
+    if (it != end(vehicle_segments_)) {
+      for (auto const& s : it->second) {
+        if (s.rt_ == rt_t) {
+          return s.stops_;
+        }
+      }
+    }
+  }
+  return {stop_idx_t{0U},
+          static_cast<stop_idx_t>(rt_transport_location_seq_[rt_t].size())};
+}
+
+bool rt_timetable::is_active(rt_transport_idx_t const rt_t,
+                             stop_idx_t const stop_idx,
+                             event_type const ev_type) const {
+  auto const stops = active_stops(rt_t);
+  return ev_type == event_type::kDep
+             ? stop_idx >= stops.from_ && stop_idx + 1U < stops.to_
+             : stop_idx > stops.from_ && stop_idx < stops.to_;
+}
+
 void rt_timetable::set_track(rt_transport_idx_t const rt_t,
                              stop_idx_t const stop_idx,
                              event_type const ev_type,
@@ -288,14 +385,13 @@ void rt_timetable::update_lbs(timetable const& tt) {
   auto tmp_bwd_lbs = hash_map<location_idx_t, std::vector<footpath>>{};
   for (auto rt_t = rt_transport_idx_t{0U}; rt_t != n_rt_transports(); ++rt_t) {
     auto const loc_seq = rt_transport_location_seq_[rt_t];
-    auto const n_segments =
-        static_cast<stop_idx_t>(rt_transport_stop_times_[rt_t].size() / 2U);
+    auto const active = active_stops(rt_t);
     auto const t = resolve_static(rt_t);
     auto const static_seq =
         t.is_valid()
             ? std::span{tt.route_location_seq_[tt.transport_route_[t.t_idx_]]}
             : std::span<stop::value_type const>{};
-    for (auto i = stop_idx_t{0U}; i != n_segments; ++i) {
+    for (auto i = active.from_; i + 1U < active.to_; ++i) {
       auto const j = static_cast<stop_idx_t>(i + 1U);
       auto const travel_time =
           duration_t{event_time(rt_t, j, event_type::kArr) -

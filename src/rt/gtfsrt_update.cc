@@ -1,6 +1,8 @@
 #include "nigiri/rt/gtfsrt_update.h"
 
+#include <algorithm>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "utl/helpers/algorithm.h"
@@ -195,7 +197,7 @@ unixtime_t fallback_pred(rt_timetable const& rtt,
   if (pred.has_value()) {
     return pred->pred_time_;
   }
-  if (stop_idx == 0U) {
+  if (stop_idx == rtt.active_stops(r.rt_).from_) {
     return unixtime_t{0_minutes};
   }
   return rtt.unix_event_time(
@@ -527,8 +529,8 @@ bool update_run(source_idx_t const src,
     }
 
     // Update departure, propagate delay.
-    if (stop_idx == 0U && has_data && upd_it->has_arrival() &&
-        !upd_it->has_departure() &&
+    if (stop_idx == rtt.active_stops(r.rt_).from_ && has_data &&
+        upd_it->has_arrival() && !upd_it->has_departure() &&
         (upd_it->arrival().has_delay() || upd_it->arrival().has_time())) {
       // First arrival has update, but first departure doesn't. Update departure
       // with arrival info (assuming they have the same static timetable,
@@ -559,8 +561,10 @@ bool update_run(source_idx_t const src,
   }
 
   auto pred_time = std::numeric_limits<delta_t>::min();
-  auto i = 0U;
-  for (auto& curr : rtt.rt_transport_stop_times_[r.rt_]) {
+  auto const active = rtt.active_stops(r.rt_);
+  auto times = rtt.rt_transport_stop_times_[r.rt_];
+  for (auto i = active.from_ * 2U; i + 2U < active.to_ * 2U; ++i) {
+    auto& curr = times[i];
     if (curr < pred_time) {
       curr = pred_time;
 
@@ -574,7 +578,6 @@ bool update_run(source_idx_t const src,
       rtt.set_data_state(r.rt_, stop, ev_type, rt_data_state::kInconsistent);
     }
     pred_time = curr;
-    ++i;
   }
 
   auto const n_not_cancelled_stops = utl::count_if(
@@ -905,6 +908,78 @@ bool update_duplicated_run(source_idx_t const src,
   return true;
 }
 
+// Whether two vehicles are known to differ: the first field both have, by how
+// well it identifies the vehicle.
+bool is_other_vehicle(gtfsrt::VehicleDescriptor const& a,
+                      gtfsrt::VehicleDescriptor const& b) {
+  if (!a.license_plate().empty() && !b.license_plate().empty()) {
+    return a.license_plate() != b.license_plate();
+  }
+  if (!a.id().empty() && !b.id().empty()) {
+    return a.id() != b.id();
+  }
+  return !a.label().empty() && !b.label().empty() && a.label() != b.label();
+}
+
+// The timetable runs a block as one transport, on the assumption that one
+// vehicle runs all its trips. If the feed reports another vehicle on a later
+// trip (a stand-in for a late one), the trips from there on get their own RT
+// transport: the stand-in does not wait for the late vehicle's arrival.
+//
+// Runs before any update is applied, so the result does not depend on the
+// order of the trips' updates. A trip without a reported vehicle stays with
+// the vehicle of the trip before it.
+void split_blocks_by_vehicle(date::sys_days const today,
+                             timetable const& tt,
+                             rt_timetable& rtt,
+                             source_idx_t const src,
+                             gtfsrt::FeedMessage const& msg) {
+  struct reported_trip {
+    run r_;
+    gtfsrt::VehicleDescriptor const* vehicle_;
+  };
+  auto trips = std::vector<reported_trip>{};
+  for (auto const& entity : msg.entity()) {
+    if (entity.has_alert() || !entity.has_trip_update()) {
+      continue;
+    }
+    auto const& tu = entity.trip_update();
+    if (!tu.has_trip() || !tu.has_vehicle() ||
+        tu.trip().schedule_relationship() !=
+            gtfsrt::TripDescriptor_ScheduleRelationship_SCHEDULED) {
+      continue;
+    }
+    try {
+      resolve_static(today, tt, src, tu.trip(), [&](run r, trip_idx_t trip) {
+        if (!tu.trip().has_start_date()) {
+          auto const aligned = align_run_to_rt_times(tt, src, r, trip, tu);
+          if (!aligned.has_value()) {
+            return utl::continue_t::kContinue;
+          }
+          r = aligned->first;
+        }
+        if (tt.transport_to_trip_section_[r.t_.t_idx_].size() > 1U) {
+          trips.push_back({r, &tu.vehicle()});
+        }
+        return utl::continue_t::kContinue;
+      });
+    } catch (std::exception const&) {
+      continue;  // reported when the update is applied
+    }
+  }
+
+  std::ranges::stable_sort(trips, {}, [](reported_trip const& x) {
+    return std::tuple{x.r_.t_.t_idx_, x.r_.t_.day_, x.r_.stop_range_.from_};
+  });
+  for (auto const [a, b] : utl::pairwise(trips)) {
+    if (a.r_.t_ == b.r_.t_ &&
+        a.r_.stop_range_.to_ <= b.r_.stop_range_.from_ + 1U &&
+        is_other_vehicle(*a.vehicle_, *b.vehicle_)) {
+      rtt.split_transport(src, tt, b.r_.t_, b.r_.stop_range_.from_);
+    }
+  }
+}
+
 statistics gtfsrt_update_msg(timetable const& tt,
                              rt_timetable& rtt,
                              source_idx_t const src,
@@ -929,6 +1004,10 @@ statistics gtfsrt_update_msg(timetable const& tt,
   span->SetAttribute("nigiri.gtfsrt.header.timestamp",
                      msg.header().timestamp());
   span->SetAttribute("nigiri.gtfsrt.total_entities", msg.entity_size());
+
+  if (!use_vehicle_position) {
+    split_blocks_by_vehicle(today, tt, rtt, src, msg);
+  }
 
   for (auto const& entity : msg.entity()) {
     auto const unsupported = [&](bool const is_set, char const* field,

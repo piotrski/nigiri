@@ -6,6 +6,7 @@
 #include <optional>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 #include "utl/visit.h"
 
@@ -47,6 +48,13 @@ struct duplicated_trip {
   trip_idx_t trip_;
 };
 
+// The stops of a static transport one vehicle runs, see
+// `rt_timetable::split_transport`.
+struct vehicle_segment {
+  interval<stop_idx_t> stops_;
+  rt_transport_idx_t rt_;
+};
+
 // General note:
 // - To deactivate bits for static transports that are updated with delays,
 //   rerouting (incl. track changes) or cancellations (without changing the
@@ -72,6 +80,30 @@ struct rt_timetable {
                                       direction_id_t = {},
                                       std::string_view trip_short_name = {},
                                       delta_t = 0);
+
+  // Gives the stops from `from` on their own RT transport: another vehicle runs
+  // the rest of the static transport's block, so the two parts must not
+  // constrain each other's times.
+  //
+  // Every RT transport of a split static transport keeps all its stops, so stop
+  // indices, trips and scheduled times stay those of the static transport.
+  // Stops outside its vehicle's segment are closed (neither in nor out
+  // allowed), so nobody can ride through from one vehicle to the other. `from`
+  // itself is the last stop of the one segment and the first of the other.
+  void split_transport(source_idx_t,
+                       timetable const&,
+                       transport,
+                       stop_idx_t from);
+
+  // The stops `rt_t` really serves: its vehicle's segment if its static
+  // transport is split, else all.
+  interval<stop_idx_t> active_stops(rt_transport_idx_t rt_t) const;
+
+  // Whether the vehicle of `rt_t` runs this event. At the stop shared by two
+  // segments, the arrival belongs to the first, the departure to the second.
+  bool is_active(rt_transport_idx_t rt_t,
+                 stop_idx_t stop_idx,
+                 event_type ev_type) const;
 
   delta_t unix_to_delta(unixtime_t const t) const {
     auto const d =
@@ -232,6 +264,23 @@ struct rt_timetable {
                                           : it->second;
   }
 
+  // The RT transport of the vehicle that runs `stops` (a trip) of `t`.
+  // resolve_rt(t) is the RT transport of the block's first vehicle.
+  rt_transport_idx_t resolve_rt(transport const t,
+                                interval<stop_idx_t> const stops) const {
+    auto const it = vehicle_segments_.find(t);
+    if (it == end(vehicle_segments_)) {
+      return resolve_rt(t);
+    }
+    auto rt_t = it->second.front().rt_;
+    for (auto const& s : it->second) {
+      if (s.stops_.from_ <= stops.from_) {
+        rt_t = s.rt_;
+      }
+    }
+    return rt_t;
+  }
+
   std::uint32_t n_rt_transports() const noexcept {
     return rt_transport_src_.size();
   }
@@ -281,6 +330,10 @@ struct rt_timetable {
   // Lookup: static transport -> realtime transport
   // only works for transport that existed in the static timetable
   hash_map<transport, rt_transport_idx_t> static_trip_lookup_;
+
+  // Static transports run by several vehicles -> their segments, by first stop.
+  // Together they cover all stops.
+  hash_map<transport, std::vector<vehicle_segment>> vehicle_segments_;
 
   // RT transport -> static transport (not for additional trips)
   vector_map<rt_transport_idx_t, variant<transport, rt_add_trip_id_idx_t>>
