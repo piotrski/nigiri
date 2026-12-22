@@ -572,7 +572,7 @@ run_stop frun::iterator::operator*() const { return rs_; }
 frun::frun(timetable const& tt, rt_timetable const* rtt, run r)
     : run{r}, tt_{&tt}, rtt_{rtt} {
   if (!is_rt() && rtt != nullptr) {
-    rt_ = rtt->resolve_rt(r.t_);
+    rt_ = rtt->resolve_rt(r.t_, r.stop_range_);
   }
   if (!is_scheduled() && rtt != nullptr &&
       r.rt_ != rt_transport_idx_t::invalid()) {

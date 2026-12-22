@@ -37,12 +37,8 @@ void resolve_rt(rt_timetable const& rtt,
                 run& output,
                 std::string_view rt_changed_trip_id,
                 source_idx_t const src) {
-  auto const it = rtt.static_trip_lookup_.find(output.t_);
-  if (it != end(rtt.static_trip_lookup_)) {
-    output.rt_ = it->second;
-    return;
-  }
   if (output.is_scheduled()) {
+    output.rt_ = rtt.resolve_rt(output.t_, output.stop_range_);
     return;
   }
   auto const rt_add_idx =
