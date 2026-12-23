@@ -805,6 +805,35 @@ TEST(rt, early_prediction_does_not_move_stop_with_no_data) {
   EXPECT_EQ(local(22h + 10min), fr[6].time(kArr));
 }
 
+// The same at the terminal two trips of a block share, whichever trip is
+// updated first.
+TEST(rt, early_departure_does_not_move_no_data_terminal_arrival) {
+  auto const tt = load_block_timetable();
+  auto const t1 = trip_update{.trip_id_ = "T1", .stops_ = {{.stop_id_ = "B"}}};
+  auto const t2 = trip_update{
+      .trip_id_ = "T2", .stops_ = {{.stop_id_ = "B", .dep_ = 21h + 25min}}};
+  for (auto const t1_first : {true, false}) {
+    auto rtt = rt::create_rt_timetable(tt, kDay);
+    auto msg = t1_first ? to_msg({t1, t2}) : to_msg({t2, t1});
+    msg.mutable_entity(t1_first ? 0 : 1)
+        ->mutable_trip_update()
+        ->mutable_stop_time_update(0)
+        ->set_schedule_relationship(
+            transit_realtime::
+                TripUpdate_StopTimeUpdate_ScheduleRelationship_NO_DATA);
+    rt::gtfsrt_update_msg(tt, rtt, source_idx_t{0}, "ZTP", msg);
+
+    auto const fr = block(tt, rtt);
+    EXPECT_EQ(local(21h + 30min), fr[2].time(kArr)) << t1_first;
+    EXPECT_EQ(local(21h + 30min), fr[2].time(kDep)) << t1_first;
+
+    // Once the feed no longer lists the arrival, it was passed.
+    apply(tt, rtt,
+          {{.trip_id_ = "T1", .stops_ = {{.stop_id_ = "unknown"}}}, t2});
+    EXPECT_EQ(local(21h + 25min), block(tt, rtt)[2].time(kDep)) << t1_first;
+  }
+}
+
 // The terminal's arrival belongs to the previous trip of the block.
 TEST(rt, early_vehicle_reports_moved_terminal_arrival) {
   auto const tt = load_block_timetable();

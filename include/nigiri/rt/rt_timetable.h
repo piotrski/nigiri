@@ -144,6 +144,19 @@ struct rt_timetable {
     return rt_transport_data_states_[rt_t][event_idx(rt_t, stop_idx, ev_type)];
   }
 
+  void set_no_data(rt_transport_idx_t const rt_t,
+                   stop_idx_t const stop_idx,
+                   event_type const ev_type,
+                   bool const no_data) {
+    rt_transport_no_data_[rt_t][event_idx(rt_t, stop_idx, ev_type)] = no_data;
+  }
+
+  bool no_data(rt_transport_idx_t const rt_t,
+               stop_idx_t const stop_idx,
+               event_type const ev_type) const {
+    return rt_transport_no_data_[rt_t][event_idx(rt_t, stop_idx, ev_type)];
+  }
+
   void update_lbs(timetable const& tt);
 
   void cancel_run(rt::run const&);
@@ -367,6 +380,10 @@ struct rt_timetable {
 
   // RT transport -> real-time data state for each event (dep, arr, dep, ...)
   vecvec<rt_transport_idx_t, rt_data_state> rt_transport_data_states_;
+
+  // RT transport -> whether the feed lists the event without data (dep, arr,
+  // ...): unlike one it does not list, it is still ahead of the vehicle.
+  vecvec<rt_transport_idx_t, bool> rt_transport_no_data_;
 
   // RT transport -> real-time track (dep, arr, dep, arr, ...)
   // - empty if no overwrite exists at all

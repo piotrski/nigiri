@@ -89,6 +89,7 @@ rt_transport_idx_t rt_timetable::add_rt_transport(
 
   rt_transport_data_states_.add_back_sized(
       rt_transport_stop_times_[rt_t].size());
+  rt_transport_no_data_.add_back_sized(rt_transport_stop_times_[rt_t].size());
   rt_transport_track_sequence_.add_back_sized(0U);
 
   auto const flags_defaults = std::array{
@@ -161,6 +162,7 @@ rt_transport_idx_t rt_timetable::add_rt_transport(
   assert(rt_transport_stop_times_.size() == rt_t_idx + 1U);
   assert(rt_transport_location_seq_.size() == rt_t_idx + 1U);
   assert(rt_transport_data_states_.size() == rt_t_idx + 1U);
+  assert(rt_transport_no_data_.size() == rt_t_idx + 1U);
   assert(rt_transport_trip_short_names_.size() == rt_t_idx + 1U);
   assert(rt_transport_section_clasz_.size() == rt_t_idx + 1U);
   assert(rt_transport_line_.size() == rt_t_idx + 1U);
@@ -232,6 +234,8 @@ void rt_timetable::split_transport(source_idx_t const src,
         rt_transport_stop_times_[old_rt][ev_idx];
     rt_transport_data_states_[new_rt][ev_idx] =
         rt_transport_data_states_[old_rt][ev_idx];
+    rt_transport_no_data_[new_rt][ev_idx] =
+        rt_transport_no_data_[old_rt][ev_idx];
     if (auto const track = get_track(old_rt, i, ev); track.has_value()) {
       set_track(new_rt, i, ev, std::string{*track});
     }

@@ -289,6 +289,19 @@ TEST_F(duplicated_fixture, copy_does_not_leave_no_data_stop_early) {
   EXPECT_EQ(at(30), fr[2].time(event_type::kArr));
 }
 
+// NO_DATA carries over to an arrival without a time of its own.
+TEST_F(duplicated_fixture, copy_does_not_depart_before_no_data_arrival) {
+  gtfsrt_update_buf(tt_, rtt_, source_idx_t{0}, "",
+                    json_to_protobuf(copy_feed("TRIP_1", R"(
+        {"stopSequence": 1, "scheduleRelationship": "NO_DATA"},
+        {"stopSequence": 2, "departure": {"delay": -600}})")));
+  auto const [copy, _] = resolve(tt_, rtt_, "TRIP_1~BUS_B");
+  ASSERT_TRUE(copy.is_rt());
+  auto const fr = frun{tt_, &rtt_, copy};
+  EXPECT_EQ(at(30), fr[1].time(event_type::kArr));
+  EXPECT_EQ(at(30), fr[1].time(event_type::kDep));
+}
+
 // The scheduled time of a passed stop does not hold an early copy.
 TEST_F(duplicated_fixture, copy_runs_early_after_passed_stops) {
   gtfsrt_update_buf(tt_, rtt_, source_idx_t{0}, "",

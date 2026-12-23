@@ -192,7 +192,7 @@ void reset_to_schedule(timetable const& tt,
 
 // The earliest time the next event can have: that of the event before it
 // (`ev_type` at this or the previous stop), if it has real-time information or
-// the feed says it has none (`no_data`: it is still ahead, on schedule).
+// the feed lists it as NO_DATA (it is still ahead, on schedule).
 // Feeds that only list the stops ahead leave the passed ones on schedule, and
 // that schedule does not hold a vehicle that runs early.
 std::optional<unixtime_t> fallback_pred(
@@ -200,8 +200,7 @@ std::optional<unixtime_t> fallback_pred(
     run const& r,
     std::optional<delay_propagation> const pred,
     stop_idx_t const stop_idx,
-    event_type const ev_type,
-    bool const no_data) {
+    event_type const ev_type) {
   if (pred.has_value()) {
     return pred->pred_time_;
   }
@@ -210,7 +209,7 @@ std::optional<unixtime_t> fallback_pred(
   }
   auto const prev_stop = static_cast<stop_idx_t>(
       ev_type == event_type::kDep ? stop_idx - 1U : stop_idx);
-  if (!no_data &&
+  if (!rtt.no_data(r.rt_, prev_stop, ev_type) &&
       rtt.data_state(r.rt_, prev_stop, ev_type) == rt_data_state::kNoRtData) {
     return std::nullopt;
   }
@@ -220,12 +219,11 @@ std::optional<unixtime_t> fallback_pred(
 // Makes the times of a run non-decreasing. Events with real-time information
 // hold all later events. Events without give way: they run to schedule, but
 // not before the last and not after the next event with information.
-// Events the feed lists as NO_DATA (`no_data`) are still ahead of the vehicle:
+// Events the feed lists as NO_DATA are still ahead of the vehicle:
 // they keep their schedule and hold later events, too.
 void restore_chronology(timetable const& tt,
                         rt_timetable& rtt,
-                        run const& r,
-                        std::vector<bool> const& no_data) {
+                        run const& r) {
   auto const active = rtt.active_stops(r.rt_);
   if (active.size() < 2) {
     return;
@@ -240,8 +238,9 @@ void restore_chronology(timetable const& tt,
     return i % 2U == 0U ? event_type::kDep : event_type::kArr;
   };
   auto const holds = [&](std::size_t const i) {
-    return no_data[i] || rtt.data_state(r.rt_, stop_of(i), type_of(i)) !=
-                             rt_data_state::kNoRtData;
+    return rtt.no_data(r.rt_, stop_of(i), type_of(i)) ||
+           rtt.data_state(r.rt_, stop_of(i), type_of(i)) !=
+               rt_data_state::kNoRtData;
   };
   // A block's trips share the terminal: dispatch its events, whichever trip
   // they belong to.
@@ -479,8 +478,6 @@ bool update_run(source_idx_t const src,
       r.is_scheduled() ? static_cast<stop_idx_t>(r.stop_range_.to_ - 1U)
                        : static_cast<stop_idx_t>(location_seq.size() - 1U);
   auto no_data = false;
-  auto no_data_events =
-      std::vector<bool>(rtt.rt_transport_stop_times_[r.rt_].size());
   auto seq_it = begin(seq_numbers);
   auto upd_it = begin(stus);
   for (; seq_it != end(seq_numbers); ++stop_idx, ++seq_it) {
@@ -602,11 +599,12 @@ bool update_run(source_idx_t const src,
 
     // Update arrival, propagate delay.
     if (stop_idx != r.stop_range_.from_) {
+      rtt.set_no_data(r.rt_, stop_idx, event_type::kArr, false);
       if (has_data && upd_it->has_arrival() &&
           (upd_it->arrival().has_delay() || upd_it->arrival().has_time())) {
         pred = update_event(
             tt, rtt, r, stop_idx, event_type::kArr, upd_it->arrival(),
-            fallback_pred(rtt, r, pred, stop_idx, event_type::kDep, no_data));
+            fallback_pred(rtt, r, pred, stop_idx, event_type::kDep));
         no_data = false;
       } else if (pred.has_value()) {
         pred = update_delay(tt, rtt, r, stop_idx, event_type::kArr,
@@ -614,11 +612,14 @@ bool update_run(source_idx_t const src,
                             rt_data_state::kPropagated);
       } else if (no_data) {
         reset_to_schedule(tt, rtt, r, stop_idx, event_type::kArr);
-        no_data_events[stop_idx * 2U - 1U] = true;
+        rtt.set_no_data(r.rt_, stop_idx, event_type::kArr, true);
       }
     }
 
     // Update departure, propagate delay.
+    if (stop_idx != last_stop_idx_of_trip) {
+      rtt.set_no_data(r.rt_, stop_idx, event_type::kDep, false);
+    }
     if (stop_idx == rtt.active_stops(r.rt_).from_ && has_data &&
         upd_it->has_arrival() && !upd_it->has_departure() &&
         (upd_it->arrival().has_delay() || upd_it->arrival().has_time())) {
@@ -634,7 +635,7 @@ bool update_run(source_idx_t const src,
           (upd_it->departure().has_time() || upd_it->departure().has_delay())) {
         pred = update_event(
             tt, rtt, r, stop_idx, event_type::kDep, upd_it->departure(),
-            fallback_pred(rtt, r, pred, stop_idx, event_type::kArr, no_data));
+            fallback_pred(rtt, r, pred, stop_idx, event_type::kArr));
         no_data = false;
       } else if (pred.has_value()) {
         pred = update_delay(tt, rtt, r, stop_idx, event_type::kDep,
@@ -642,7 +643,7 @@ bool update_run(source_idx_t const src,
                             rt_data_state::kPropagated);
       } else if (no_data) {
         reset_to_schedule(tt, rtt, r, stop_idx, event_type::kDep);
-        no_data_events[stop_idx * 2U] = true;
+        rtt.set_no_data(r.rt_, stop_idx, event_type::kDep, true);
       }
     }
 
@@ -651,7 +652,7 @@ bool update_run(source_idx_t const src,
     }
   }
 
-  restore_chronology(tt, rtt, r, no_data_events);
+  restore_chronology(tt, rtt, r);
 
   auto const n_not_cancelled_stops = utl::count_if(
       rtt.rt_transport_location_seq_[r.rt_],
@@ -915,8 +916,6 @@ bool update_duplicated_run(source_idx_t const src,
   };
   auto pred = std::optional<delay_propagation>{};
   auto no_data = false;
-  auto no_data_events =
-      std::vector<bool>(rtt.rt_transport_stop_times_[copy.rt_].size());
   auto prev = std::optional<unixtime_t>{};
   auto const set = [&](stop_idx_t const i, event_type const ev,
                        gtfsrt::TripUpdate_StopTimeEvent const* const update) {
@@ -924,6 +923,7 @@ bool update_duplicated_run(source_idx_t const src,
     auto time = rtt.unix_event_time(copy.rt_, i, ev);
     auto state = rtt.data_state(copy.rt_, i, ev);
     if (update != nullptr) {
+      no_data = false;
       time = update->has_time() ? to_unix(update->time())
                                 : scheduled + to_duration(update->delay());
       state = rt_data_state::kPredicted;
@@ -933,8 +933,8 @@ bool update_duplicated_run(source_idx_t const src,
     } else if (no_data) {
       time = scheduled;
       state = rt_data_state::kNoRtData;
-      no_data_events[i * 2U - (ev == event_type::kArr ? 1U : 0U)] = true;
     }
+    rtt.set_no_data(copy.rt_, i, ev, no_data);
     if (state == rt_data_state::kNoRtData && !no_data) {
       time = scheduled;
     } else {
@@ -966,10 +966,6 @@ bool update_duplicated_run(source_idx_t const src,
       pred = std::nullopt;
       stu = nullptr;
     }
-    if (stu != nullptr &&
-        (has_time(stu->arrival()) || has_time(stu->departure()))) {
-      no_data = false;
-    }
     if (i != 0U) {
       set(i, event_type::kArr,
           stu != nullptr && has_time(stu->arrival()) ? &stu->arrival()
@@ -985,7 +981,7 @@ bool update_duplicated_run(source_idx_t const src,
       set(i, event_type::kDep, dep);
     }
   }
-  restore_chronology(tt, rtt, copy, no_data_events);
+  restore_chronology(tt, rtt, copy);
   return true;
 }
 
