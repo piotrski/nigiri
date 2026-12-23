@@ -351,6 +351,32 @@ TEST_F(duplicated_fixture, departure_goes_back_once_no_data_arrival_passed) {
   }
 }
 
+// The stops after a held departure get the vehicle's own delay, for absolute
+// times as for delays.
+TEST_F(duplicated_fixture, held_departure_propagates_its_own_delay) {
+  for (auto const is_copy : {false, true}) {
+    for (auto const& departure :
+         {R"({"delay": -600})"s,
+          R"({"time": ")" + std::to_string(kTripStart + 20 * 60) + R"("})"}) {
+      auto rtt = rtt_;
+      auto const updates = R"(
+          {"stopSequence": 1, "scheduleRelationship": "NO_DATA"},
+          {"stopSequence": 2, "departure": )" +
+                           departure + "}";
+      gtfsrt_update_buf(tt_, rtt, source_idx_t{0}, "",
+                        json_to_protobuf(is_copy
+                                             ? copy_feed("TRIP_1", updates)
+                                             : scheduled_feed("TRIP_1",
+                                                              updates)));
+      auto const [r, _] =
+          resolve(tt_, rtt, is_copy ? "TRIP_1~BUS_B" : "TRIP_1");
+      auto const fr = frun{tt_, &rtt, r};
+      EXPECT_EQ(at(30), fr[1].time(event_type::kDep)) << is_copy << departure;
+      EXPECT_EQ(at(50), fr[2].time(event_type::kArr)) << is_copy << departure;
+    }
+  }
+}
+
 // A rejected platform change skips the stop's times, but its NO_DATA is over.
 TEST_F(duplicated_fixture, rejected_platform_change_ends_no_data) {
   auto const update = [&](std::string const& stop_time_updates) {

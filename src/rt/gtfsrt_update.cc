@@ -157,16 +157,10 @@ delay_propagation update_event(timetable const& tt,
                                    rt_data_state::kPredicted, pred_time);
     rtt.dispatch_delay(r, stop_idx, ev_type,
                        lower_bounded_new_time - static_time);
-    // At a trip's first departure, the lower bound is the previous trip's
-    // arrival (shared stop of a block). It holds this departure, but only the
-    // trip's own delay is propagated, like for relative updates. Otherwise the
-    // result would depend on the order of the trips' updates.
-    auto const is_first_dep_of_trip = r.is_scheduled() &&
-                                      ev_type == event_type::kDep &&
-                                      stop_idx == r.stop_range_.from_;
-    return {lower_bounded_new_time,
-            (is_first_dep_of_trip ? new_time : lower_bounded_new_time) -
-                static_time};
+    // The bound holds this event, but only the trip's own delay is propagated,
+    // like for relative updates. Otherwise the result would depend on the order
+    // of the updates of a block's trips.
+    return {lower_bounded_new_time, new_time - static_time};
   }
 }
 
@@ -914,7 +908,7 @@ bool update_duplicated_run(source_idx_t const src,
     return std::chrono::duration_cast<duration_t>(
         std::chrono::seconds{seconds});
   };
-  auto pred = std::optional<delay_propagation>{};
+  auto own_delay = std::optional<duration_t>{};
   auto no_data = false;
   auto prev = std::optional<unixtime_t>{};
   auto const set = [&](stop_idx_t const i, event_type const ev,
@@ -928,8 +922,8 @@ bool update_duplicated_run(source_idx_t const src,
       time = update->has_time() ? to_unix(update->time())
                                 : scheduled + to_duration(update->delay());
       state = rt_data_state::kPredicted;
-    } else if (pred.has_value()) {
-      time = scheduled + pred->pred_delay_;
+    } else if (own_delay.has_value()) {
+      time = scheduled + *own_delay;
       state = rt_data_state::kPropagated;
     } else if (no_data) {
       time = scheduled;
@@ -940,16 +934,10 @@ bool update_duplicated_run(source_idx_t const src,
       rtt.update_time(copy.rt_, i, ev, scheduled, state);
       return;
     }
-    time = rtt.update_time_not_before(copy.rt_, i, ev, time, state, prev);
-    prev = time;
     if (update != nullptr) {
-      pred = delay_propagation{
-          time, update->has_time()
-                    ? std::chrono::duration_cast<duration_t>(time - scheduled)
-                    : to_duration(update->delay())};
-    } else if (pred.has_value()) {
-      pred->pred_time_ = time;
+      own_delay = time - scheduled;
     }
+    prev = rtt.update_time_not_before(copy.rt_, i, ev, time, state, prev);
   };
   auto const has_time = [](gtfsrt::TripUpdate_StopTimeEvent const& ev) {
     return ev.has_time() || ev.has_delay();
@@ -960,7 +948,7 @@ bool update_duplicated_run(source_idx_t const src,
         stu->schedule_relationship() ==
             gtfsrt::TripUpdate_StopTimeUpdate_ScheduleRelationship_NO_DATA) {
       no_data = true;
-      pred = std::nullopt;
+      own_delay = std::nullopt;
       stu = nullptr;
     }
     if (i != 0U) {

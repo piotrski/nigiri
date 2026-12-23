@@ -843,6 +843,25 @@ TEST(rt, early_departure_does_not_move_no_data_terminal_arrival) {
   }
 }
 
+// T1's arrival holds T2's first stops, but T2's own delay reaches the stops it
+// does not list, whichever update comes first.
+TEST(rt, held_arrival_propagates_its_own_delay_in_any_order) {
+  auto const tt = load_block_timetable();
+  auto const t1 = trip_update{
+      .trip_id_ = "T1", .stops_ = {{.stop_id_ = "B", .arr_ = 21h + 40min}}};
+  auto const t2 = trip_update{
+      .trip_id_ = "T2",
+      .stops_ = {{.stop_id_ = "B", .dep_ = 21h + 38min},
+                 {.stop_id_ = "D", .arr_ = 21h + 39min}}};
+  for (auto const& updates : {std::vector{t1, t2}, std::vector{t2, t1}}) {
+    auto rtt = rt::create_rt_timetable(tt, kDay);
+    apply(tt, rtt, updates);
+    auto const fr = block(tt, rtt);
+    EXPECT_EQ(local(21h + 40min), fr[3].time(kArr));
+    EXPECT_EQ(local(21h + 44min), fr[4].time(kArr));
+  }
+}
+
 // The terminal's arrival belongs to the previous trip of the block.
 TEST(rt, early_vehicle_reports_moved_terminal_arrival) {
   auto const tt = load_block_timetable();
