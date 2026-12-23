@@ -196,10 +196,14 @@ void add_starts_in_interval(direction const search_dir,
           continue;
         }
 
-        auto const ev_time = rtt->unix_event_time(
-            rt_t, static_cast<stop_idx_t>(i),
-            (search_dir == direction::kForward ? event_type::kDep
-                                               : event_type::kArr));
+        auto const ev_type = search_dir == direction::kForward
+                                 ? event_type::kDep
+                                 : event_type::kArr;
+        if (!rtt->is_active(rt_t, static_cast<stop_idx_t>(i), ev_type)) {
+          continue;  // another vehicle's event at the stop where they change
+        }
+        auto const ev_time =
+            rtt->unix_event_time(rt_t, static_cast<stop_idx_t>(i), ev_type);
         auto const d = get_duration(search_dir, ev_time, location_offset);
         if (d == footpath::kMaxDuration) {
           trace_start("        {} => infeasible\n", ev_time);

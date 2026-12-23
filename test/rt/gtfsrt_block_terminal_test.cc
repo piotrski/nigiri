@@ -12,6 +12,7 @@
 #include "nigiri/rt/rt_timetable.h"
 #include "nigiri/timetable.h"
 
+#include "../raptor_search.h"
 #include "./util.h"
 
 using namespace date;
@@ -92,6 +93,7 @@ struct trip_update {
   std::string trip_id_;
   std::vector<stop_update> stops_{};
   bool cancelled_{false};
+  std::string vehicle_{};
 };
 
 transit_realtime::FeedMessage to_msg(std::vector<trip_update> const& updates) {
@@ -107,6 +109,9 @@ transit_realtime::FeedMessage to_msg(std::vector<trip_update> const& updates) {
     e->set_id(u.trip_id_);
     auto const tu = e->mutable_trip_update();
     tu->mutable_trip()->set_trip_id(u.trip_id_);
+    if (!u.vehicle_.empty()) {
+      tu->mutable_vehicle()->set_id(u.vehicle_);
+    }
     if (u.cancelled_) {
       tu->mutable_trip()->set_schedule_relationship(
           transit_realtime::TripDescriptor_ScheduleRelationship_CANCELED);
@@ -159,6 +164,25 @@ std::uint64_t apply(timetable const& tt,
   return rt::gtfsrt_update_msg(tt, rtt, source_idx_t{0}, "ZTP", to_msg(updates))
       .total_entities_success_;
 }
+
+// The run of one trip, with the realtime transport of its vehicle.
+rt::frun trip(timetable const& tt,
+              rt_timetable const& rtt,
+              std::string const& trip_id) {
+  return rt::frun{tt, &rtt, resolve(tt, rtt, trip_id)};
+}
+
+// T1 arrives at B (21:30) 25 min late on V1, a stand-in V2 runs T2 on time
+// (21:39) from there: Kraków line 139 on 2026-12-22.
+trip_update const kLate{.trip_id_ = "T1",
+                        .stops_ = {{.stop_id_ = "B", .arr_ = 21h + 55min}},
+                        .vehicle_ = "V1"};
+trip_update const kStandIn{
+    .trip_id_ = "T2",
+    .stops_ = {{.stop_id_ = "B", .dep_ = 21h + 40min},
+               {.stop_id_ = "D", .arr_ = 21h + 46min, .dep_ = 21h + 47min},
+               {.stop_id_ = "A", .arr_ = 21h + 52min}},
+    .vehicle_ = "V2"};
 
 constexpr auto const kArr = event_type::kArr;
 constexpr auto const kDep = event_type::kDep;
@@ -482,4 +506,174 @@ TEST(rt, block_terminal_cancelled_incoming_trip) {
   EXPECT_TRUE(fr.is_cancelled());
   EXPECT_EQ(local(21h + 30min), fr[2].time(kArr));
   EXPECT_EQ(local(21h + 39min), fr[2].time(kDep));
+}
+
+// (f) Another vehicle runs the next trip: it does not wait for the late one,
+// and the late one is not pulled forward, whatever the order in the feed.
+TEST(rt, block_vehicles_stand_in_does_not_wait) {
+  auto const tt = load_block_timetable();
+  for (auto const& updates :
+       {std::vector{kLate, kStandIn}, std::vector{kStandIn, kLate}}) {
+    SCOPED_TRACE(updates.front().trip_id_ + " first");
+    auto rtt = rt::create_rt_timetable(tt, kDay);
+    EXPECT_EQ(2U, apply(tt, rtt, updates));
+
+    auto const t1 = trip(tt, rtt, "T1");
+    auto const t2 = trip(tt, rtt, "T2");
+    auto const t3 = trip(tt, rtt, "T3");
+    EXPECT_EQ(t1.t_, t2.t_);
+    EXPECT_NE(t1.rt_, t2.rt_);
+    EXPECT_EQ(local(21h + 55min), t1[2].time(kArr));
+    EXPECT_EQ(local(21h + 40min), t2[0].time(kDep));
+    EXPECT_EQ(local(21h + 46min), t2[1].time(kArr));
+    EXPECT_EQ(local(21h + 47min), t2[1].time(kDep));
+    EXPECT_EQ(local(21h + 52min), t2[2].time(kArr));
+
+    // T3 has no reported vehicle: it stays with the one before it.
+    EXPECT_EQ(t2.rt_, t3.rt_);
+    EXPECT_EQ(local(22h), t3[0].time(kDep));
+
+    // Stops, trips and scheduled times are still the static transport's.
+    EXPECT_EQ("B", t2[0].id());
+    EXPECT_EQ(local(21h + 39min), t2[0].scheduled_time(kDep));
+    EXPECT_FALSE(t1.is_cancelled());
+    EXPECT_FALSE(t2.is_cancelled());
+  }
+}
+
+TEST(rt, block_vehicles_segments) {
+  auto const tt = load_block_timetable();
+  auto rtt = rt::create_rt_timetable(tt, kDay);
+  EXPECT_EQ(2U, apply(tt, rtt, {kLate, kStandIn}));
+
+  auto const a = trip(tt, rtt, "T1").rt_;
+  auto const b = trip(tt, rtt, "T2").rt_;
+  EXPECT_EQ((interval{stop_idx_t{0U}, stop_idx_t{3U}}), rtt.active_stops(a));
+  EXPECT_EQ((interval{stop_idx_t{2U}, stop_idx_t{7U}}), rtt.active_stops(b));
+  // At the shared terminal, V1 arrives and V2 departs.
+  EXPECT_TRUE(rtt.is_active(a, 2U, kArr));
+  EXPECT_FALSE(rtt.is_active(a, 2U, kDep));
+  EXPECT_FALSE(rtt.is_active(b, 2U, kArr));
+  EXPECT_TRUE(rtt.is_active(b, 2U, kDep));
+  for (auto i = stop_idx_t{0U}; i != 7U; ++i) {
+    EXPECT_EQ(i > 2U,
+              stop{rtt.rt_transport_location_seq_[a][i]}.is_cancelled());
+    EXPECT_EQ(i < 2U,
+              stop{rtt.rt_transport_location_seq_[b][i]}.is_cancelled());
+  }
+}
+
+// The same vehicle (or an unknown one) cannot leave before it has arrived.
+TEST(rt, block_vehicles_same_vehicle_still_waits) {
+  auto const tt = load_block_timetable();
+  for (auto const vehicle : {"V1", ""}) {
+    SCOPED_TRACE(vehicle);
+    auto rtt = rt::create_rt_timetable(tt, kDay);
+    auto next = kStandIn;
+    next.vehicle_ = vehicle;
+    EXPECT_EQ(2U, apply(tt, rtt, {kLate, next}));
+
+    auto const t2 = trip(tt, rtt, "T2");
+    EXPECT_EQ(trip(tt, rtt, "T1").rt_, t2.rt_);
+    EXPECT_EQ(local(21h + 55min), t2[0].time(kDep));
+    EXPECT_EQ(local(21h + 55min), t2[2].time(kArr));
+    EXPECT_EQ(1U, rtt.n_rt_transports());
+  }
+}
+
+// V1 comes back for T3 after V2 ran T2.
+TEST(rt, block_vehicles_three_segments) {
+  auto const tt = load_block_timetable();
+  auto rtt = rt::create_rt_timetable(tt, kDay);
+  auto stand_in = kStandIn;
+  stand_in.stops_.back().arr_ = 22h + 9min;
+  EXPECT_EQ(3U, apply(tt, rtt,
+                      {{.trip_id_ = "T3",
+                        .stops_ = {{.stop_id_ = "A", .dep_ = 22h + 1min}},
+                        .vehicle_ = "V1"},
+                       stand_in,
+                       kLate}));
+
+  EXPECT_EQ(3U, rtt.n_rt_transports());
+  EXPECT_EQ(local(21h + 55min), trip(tt, rtt, "T1")[2].time(kArr));
+  EXPECT_EQ(local(21h + 40min), trip(tt, rtt, "T2")[0].time(kDep));
+  EXPECT_EQ(local(22h + 9min), trip(tt, rtt, "T2")[2].time(kArr));
+  EXPECT_EQ(local(22h + 1min), trip(tt, rtt, "T3")[0].time(kDep));
+  EXPECT_EQ(local(22h + 11min), trip(tt, rtt, "T3")[1].time(kArr));
+}
+
+// The next message of an incremental timetable finds the block split.
+TEST(rt, block_vehicles_repeated_update) {
+  auto const tt = load_block_timetable();
+  auto rtt = rt::create_rt_timetable(tt, kDay);
+  EXPECT_EQ(2U, apply(tt, rtt, {kLate, kStandIn}));
+  auto const n = rtt.n_rt_transports();
+  auto later = kStandIn;
+  later.stops_.back().arr_ = 21h + 53min;
+  EXPECT_EQ(2U, apply(tt, rtt, {later, kLate}));
+
+  EXPECT_EQ(n, rtt.n_rt_transports());
+  EXPECT_EQ(local(21h + 55min), trip(tt, rtt, "T1")[2].time(kArr));
+  EXPECT_EQ(local(21h + 53min), trip(tt, rtt, "T2")[2].time(kArr));
+}
+
+// A split after the hold was applied: the stand-in's own times replace it.
+TEST(rt, block_vehicles_split_after_update_without_vehicles) {
+  auto const tt = load_block_timetable();
+  auto rtt = rt::create_rt_timetable(tt, kDay);
+  auto late = kLate;
+  late.vehicle_.clear();
+  EXPECT_EQ(1U, apply(tt, rtt, {late}));
+  EXPECT_EQ(local(21h + 55min), trip(tt, rtt, "T2")[0].time(kDep));
+  EXPECT_EQ(2U, apply(tt, rtt, {kLate, kStandIn}));
+  EXPECT_EQ(local(21h + 40min), trip(tt, rtt, "T2")[0].time(kDep));
+  EXPECT_EQ(local(21h + 46min), trip(tt, rtt, "T2")[1].time(kArr));
+}
+
+// Cancelling one vehicle's trip leaves the other vehicle's trips running.
+TEST(rt, block_vehicles_cancelled_trip) {
+  auto const tt = load_block_timetable();
+  auto rtt = rt::create_rt_timetable(tt, kDay);
+  EXPECT_EQ(2U, apply(tt, rtt, {kLate, kStandIn}));
+  EXPECT_EQ(1U, apply(tt, rtt, {{.trip_id_ = "T1", .cancelled_ = true}}));
+  EXPECT_TRUE(trip(tt, rtt, "T1").is_cancelled());
+  EXPECT_FALSE(trip(tt, rtt, "T2").is_cancelled());
+}
+
+TEST(rt, block_vehicles_stand_in_arrival_only_at_first_stop) {
+  auto const tt = load_block_timetable();
+  auto rtt = rt::create_rt_timetable(tt, kDay);
+  EXPECT_EQ(2U, apply(tt, rtt,
+                      {kLate,
+                       {.trip_id_ = "T2",
+                        .stops_ = {{.stop_id_ = "B", .arr_ = 21h + 42min}},
+                        .vehicle_ = "V2"}}));
+
+  EXPECT_EQ(local(21h + 42min), trip(tt, rtt, "T2")[0].time(kDep));
+}
+
+TEST(rt, block_vehicles_routing) {
+  auto const tt = load_block_timetable();
+  auto rtt = rt::create_rt_timetable(tt, kDay);
+  EXPECT_EQ(2U, apply(tt, rtt, {kLate, kStandIn}));
+  rtt.update_lbs(tt);
+
+  // B -> D: the stand-in at 21:40, not held until 21:55.
+  auto const direct =
+      test::raptor_search(tt, &rtt, "B", "D", local(21h + 35min));
+  ASSERT_EQ(1U, direct.size());
+  EXPECT_EQ(local(21h + 46min), direct.begin()->arrival_time());
+
+  // C -> D: V1 brings the rider to B at 21:55, after V2 has left with T2.
+  // Riding through is only possible on one vehicle.
+  EXPECT_EQ(0U,
+            test::raptor_search(tt, &rtt, "C", "D", local(21h + 15min)).size());
+
+  auto same = rt::create_rt_timetable(tt, kDay);
+  auto next = kStandIn;
+  next.vehicle_ = "V1";
+  EXPECT_EQ(2U, apply(tt, same, {kLate, next}));
+  same.update_lbs(tt);
+  EXPECT_EQ(
+      1U, test::raptor_search(tt, &same, "C", "D", local(21h + 15min)).size());
 }
