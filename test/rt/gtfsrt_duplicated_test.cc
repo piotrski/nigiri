@@ -138,6 +138,22 @@ std::string copy_feed(std::string const& trip_id,
          stop_time_updates + "]}}]}";
 }
 
+// A feed with only the given stop time updates for the scheduled `trip_id`.
+std::string scheduled_feed(std::string const& trip_id,
+                           std::string const& stop_time_updates) {
+  return R"({
+ "header": {"gtfsRealtimeVersion": "2.0", "incrementality": "FULL_DATASET",
+            "timestamp": ")" +
+         std::to_string(kTripStart) + R"("},
+ "entity": [{
+  "id": "scheduled",
+  "tripUpdate": {
+   "trip": {"tripId": ")" +
+         trip_id + R"(", "startDate": "20230810"},
+   "stopTimeUpdate": [)" +
+         stop_time_updates + "]}}]}";
+}
+
 std::pair<run, trip_idx_t> resolve(timetable const& tt,
                                    rt_timetable const& rtt,
                                    std::string const& trip_id) {
@@ -300,6 +316,56 @@ TEST_F(duplicated_fixture, copy_does_not_depart_before_no_data_arrival) {
   auto const fr = frun{tt_, &rtt_, copy};
   EXPECT_EQ(at(30), fr[1].time(event_type::kArr));
   EXPECT_EQ(at(30), fr[1].time(event_type::kDep));
+}
+
+// The NO_DATA arrival at B holds the departure only while the feed lists it.
+TEST_F(duplicated_fixture, departure_goes_back_once_no_data_arrival_passed) {
+  for (auto const is_copy : {false, true}) {
+    auto rtt = rtt_;
+    auto const update = [&](std::string const& stop_time_updates) {
+      gtfsrt_update_buf(
+          tt_, rtt, source_idx_t{0}, "",
+          json_to_protobuf(is_copy
+                               ? copy_feed("TRIP_1", stop_time_updates)
+                               : scheduled_feed("TRIP_1", stop_time_updates)));
+    };
+    auto const at_b = [&]() {
+      auto const [r, _] =
+          resolve(tt_, rtt, is_copy ? "TRIP_1~BUS_B" : "TRIP_1");
+      auto const fr = frun{tt_, &rtt, r};
+      return std::pair{fr[1].time(event_type::kDep),
+                       fr[1].data_state(event_type::kDep)};
+    };
+    update(R"(
+        {"stopSequence": 1, "scheduleRelationship": "NO_DATA"},
+        {"stopSequence": 2, "departure": {"delay": -600}})");
+    EXPECT_EQ((std::pair{at(30), rt_data_state::kInconsistent}), at_b())
+        << is_copy;
+
+    update(R"({"stopSequence": 3, "arrival": {"delay": -2100}})");
+    EXPECT_EQ((std::pair{at(20), rt_data_state::kPredicted}), at_b())
+        << is_copy;
+    auto const [r, _] = resolve(tt_, rtt, is_copy ? "TRIP_1~BUS_B" : "TRIP_1");
+    EXPECT_EQ(at(25), (frun{tt_, &rtt, r}[2].time(event_type::kArr)))
+        << is_copy;
+  }
+}
+
+// A rejected platform change skips the stop's times, but its NO_DATA is over.
+TEST_F(duplicated_fixture, rejected_platform_change_ends_no_data) {
+  auto const update = [&](std::string const& stop_time_updates) {
+    gtfsrt_update_buf(
+        tt_, rtt_, source_idx_t{0}, "",
+        json_to_protobuf(scheduled_feed("TRIP_1", stop_time_updates)));
+  };
+  update(R"({"stopSequence": 2, "scheduleRelationship": "NO_DATA"})");
+  update(R"(
+      {"stopSequence": 2, "stopId": "unknown"},
+      {"stopSequence": 3, "arrival": {"delay": -2100}})");
+
+  auto const [r, _] = resolve(tt_, rtt_, "TRIP_1");
+  ASSERT_TRUE(r.is_rt());
+  EXPECT_EQ(at(25), (frun{tt_, &rtt_, r}[2].time(event_type::kArr)));
 }
 
 // The scheduled time of a passed stop does not hold an early copy.

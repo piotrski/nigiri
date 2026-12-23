@@ -4,6 +4,7 @@
 #include <limits>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "utl/helpers/algorithm.h"
@@ -126,12 +127,8 @@ delay_propagation update_delay(timetable const& tt,
   auto const static_time =
       r.is_scheduled() ? tt.event_time(r.t_, stop_idx, ev_type) : min.value();
   auto const new_time = static_time + delay;
-  auto const lower_bounded_new_time =
-      min.has_value() ? std::max(*min, new_time) : new_time;
-  rtt.update_time(r.rt_, stop_idx, ev_type, lower_bounded_new_time,
-                  lower_bounded_new_time != new_time
-                      ? rt_data_state::kInconsistent
-                      : state);
+  auto const lower_bounded_new_time = rtt.update_time_not_before(
+      r.rt_, stop_idx, ev_type, new_time, state, min);
   rtt.dispatch_delay(r, stop_idx, ev_type,
                      lower_bounded_new_time - static_time);
   return {rtt.unix_event_time(r.rt_, stop_idx, ev_type), delay};
@@ -156,11 +153,8 @@ delay_propagation update_event(timetable const& tt,
     auto const static_time =
         r.is_scheduled() ? tt.event_time(r.t_, stop_idx, ev_type) : new_time;
     auto const lower_bounded_new_time =
-        pred_time.has_value() ? std::max(*pred_time, new_time) : new_time;
-    rtt.update_time(r.rt_, stop_idx, ev_type, lower_bounded_new_time,
-                    lower_bounded_new_time != new_time
-                        ? rt_data_state::kInconsistent
-                        : rt_data_state::kPredicted);
+        rtt.update_time_not_before(r.rt_, stop_idx, ev_type, new_time,
+                                   rt_data_state::kPredicted, pred_time);
     rtt.dispatch_delay(r, stop_idx, ev_type,
                        lower_bounded_new_time - static_time);
     // At a trip's first departure, the lower bound is the previous trip's
@@ -209,7 +203,7 @@ std::optional<unixtime_t> fallback_pred(
   }
   auto const prev_stop = static_cast<stop_idx_t>(
       ev_type == event_type::kDep ? stop_idx - 1U : stop_idx);
-  if (!rtt.no_data(r.rt_, prev_stop, ev_type) &&
+  if (!rtt.reported(r.rt_, prev_stop, ev_type).no_data_ &&
       rtt.data_state(r.rt_, prev_stop, ev_type) == rt_data_state::kNoRtData) {
     return std::nullopt;
   }
@@ -221,6 +215,8 @@ std::optional<unixtime_t> fallback_pred(
 // not before the last and not after the next event with information.
 // Events the feed lists as NO_DATA are still ahead of the vehicle:
 // they keep their schedule and hold later events, too.
+// Starts from the times as reported, so an event that was held goes back once
+// the event that held it changes.
 void restore_chronology(timetable const& tt,
                         rt_timetable& rtt,
                         run const& r) {
@@ -229,6 +225,8 @@ void restore_chronology(timetable const& tt,
     return;
   }
   auto times = rtt.rt_transport_stop_times_[r.rt_];
+  auto states = rtt.rt_transport_data_states_[r.rt_];
+  auto const reported = rtt.rt_transport_reported_[r.rt_];
   auto const from = active.from_ * 2U;
   auto const to = active.to_ * 2U - 2U;
   auto const stop_of = [](std::size_t const i) {
@@ -238,9 +236,8 @@ void restore_chronology(timetable const& tt,
     return i % 2U == 0U ? event_type::kDep : event_type::kArr;
   };
   auto const holds = [&](std::size_t const i) {
-    return rtt.no_data(r.rt_, stop_of(i), type_of(i)) ||
-           rtt.data_state(r.rt_, stop_of(i), type_of(i)) !=
-               rt_data_state::kNoRtData;
+    return reported[i].no_data_ ||
+           reported[i].state_ != rt_data_state::kNoRtData;
   };
   // A block's trips share the terminal: dispatch its events, whichever trip
   // they belong to.
@@ -261,31 +258,22 @@ void restore_chronology(timetable const& tt,
   auto next = std::numeric_limits<delta_t>::max();
   for (auto i = to; i != from; --i) {
     if (holds(i - 1U)) {
-      next = times[i - 1U];
+      next = reported[i - 1U].time_;
     }
     upper[i - 1U - from] = next;
   }
 
   auto lower = std::numeric_limits<delta_t>::min();
   for (auto i = from; i != to; ++i) {
+    auto const own_time =
+        !holds(i) && r.is_scheduled()
+            ? rtt.unix_to_delta(tt.event_time(r.t_, stop_of(i), type_of(i)))
+            : reported[i].time_;
+    set(i, std::max(std::min(own_time, upper[i - from]), lower));
+    states[i] =
+        own_time < lower ? rt_data_state::kInconsistent : reported[i].state_;
     if (holds(i)) {
-      if (times[i] < lower) {
-        set(i, lower);
-        rtt.set_data_state(r.rt_, stop_of(i), type_of(i),
-                           rt_data_state::kInconsistent);
-      }
       lower = times[i];
-    } else {
-      auto const scheduled =
-          r.is_scheduled()
-              ? rtt.unix_to_delta(tt.event_time(r.t_, stop_of(i), type_of(i)))
-              : times[i];
-      auto const time = std::min(scheduled, upper[i - from]);
-      set(i, std::max(time, lower));
-      if (scheduled < lower) {
-        rtt.set_data_state(r.rt_, stop_of(i), type_of(i),
-                           rt_data_state::kInconsistent);
-      }
     }
   }
 }
@@ -456,6 +444,26 @@ bool update_run(source_idx_t const src,
 
   auto const& stus = tripUpdate.stop_time_update();
 
+  // Only this update says which events are NO_DATA now. Those of the last one
+  // no longer hold the events after them.
+  auto const first_stop_idx_of_trip =
+      r.is_scheduled() ? r.stop_range_.from_ : stop_idx_t{0U};
+  auto const last_stop_idx_of_trip =
+      r.is_scheduled() ? static_cast<stop_idx_t>(r.stop_range_.to_ - 1U)
+                       : static_cast<stop_idx_t>(location_seq.size() - 1U);
+  auto had_no_data = false;
+  auto const clear_no_data = [&](stop_idx_t const i, event_type const ev) {
+    had_no_data |=
+        std::exchange(rtt.reported(r.rt_, i, ev).no_data_, false);
+  };
+  for (auto i = first_stop_idx_of_trip; i < last_stop_idx_of_trip; ++i) {
+    clear_no_data(i, event_type::kDep);
+    clear_no_data(static_cast<stop_idx_t>(i + 1U), event_type::kArr);
+  }
+  if (had_no_data) {
+    restore_chronology(tt, rtt, r);
+  }
+
   // Detect duplicate stop sequence:
   // SKIPPED + SCHEDULED
   auto const is_duplicate_seq_with_skip = [&](auto const it) {
@@ -472,11 +480,7 @@ bool update_run(source_idx_t const src,
   };
 
   auto pred = std::optional<delay_propagation>{};
-  auto stop_idx =
-      r.is_scheduled() ? r.stop_range_.from_ : static_cast<unsigned short>(0U);
-  auto const last_stop_idx_of_trip =
-      r.is_scheduled() ? static_cast<stop_idx_t>(r.stop_range_.to_ - 1U)
-                       : static_cast<stop_idx_t>(location_seq.size() - 1U);
+  auto stop_idx = first_stop_idx_of_trip;
   auto no_data = false;
   auto seq_it = begin(seq_numbers);
   auto upd_it = begin(stus);
@@ -599,7 +603,6 @@ bool update_run(source_idx_t const src,
 
     // Update arrival, propagate delay.
     if (stop_idx != r.stop_range_.from_) {
-      rtt.set_no_data(r.rt_, stop_idx, event_type::kArr, false);
       if (has_data && upd_it->has_arrival() &&
           (upd_it->arrival().has_delay() || upd_it->arrival().has_time())) {
         pred = update_event(
@@ -612,14 +615,11 @@ bool update_run(source_idx_t const src,
                             rt_data_state::kPropagated);
       } else if (no_data) {
         reset_to_schedule(tt, rtt, r, stop_idx, event_type::kArr);
-        rtt.set_no_data(r.rt_, stop_idx, event_type::kArr, true);
+        rtt.reported(r.rt_, stop_idx, event_type::kArr).no_data_ = true;
       }
     }
 
     // Update departure, propagate delay.
-    if (stop_idx != last_stop_idx_of_trip) {
-      rtt.set_no_data(r.rt_, stop_idx, event_type::kDep, false);
-    }
     if (stop_idx == rtt.active_stops(r.rt_).from_ && has_data &&
         upd_it->has_arrival() && !upd_it->has_departure() &&
         (upd_it->arrival().has_delay() || upd_it->arrival().has_time())) {
@@ -643,7 +643,7 @@ bool update_run(source_idx_t const src,
                             rt_data_state::kPropagated);
       } else if (no_data) {
         reset_to_schedule(tt, rtt, r, stop_idx, event_type::kDep);
-        rtt.set_no_data(r.rt_, stop_idx, event_type::kDep, true);
+        rtt.reported(r.rt_, stop_idx, event_type::kDep).no_data_ = true;
       }
     }
 
@@ -920,8 +920,9 @@ bool update_duplicated_run(source_idx_t const src,
   auto const set = [&](stop_idx_t const i, event_type const ev,
                        gtfsrt::TripUpdate_StopTimeEvent const* const update) {
     auto const scheduled = static_time(i, ev);
-    auto time = rtt.unix_event_time(copy.rt_, i, ev);
-    auto state = rtt.data_state(copy.rt_, i, ev);
+    auto& reported = rtt.reported(copy.rt_, i, ev);
+    auto time = unixtime_t{rtt.base_day_ + duration_t{reported.time_}};
+    auto state = reported.state_;
     if (update != nullptr) {
       no_data = false;
       time = update->has_time() ? to_unix(update->time())
@@ -934,16 +935,13 @@ bool update_duplicated_run(source_idx_t const src,
       time = scheduled;
       state = rt_data_state::kNoRtData;
     }
-    rtt.set_no_data(copy.rt_, i, ev, no_data);
+    reported.no_data_ = no_data;
     if (state == rt_data_state::kNoRtData && !no_data) {
-      time = scheduled;
-    } else {
-      if (prev.has_value() && time < *prev) {
-        time = *prev;
-        state = rt_data_state::kInconsistent;
-      }
-      prev = time;
+      rtt.update_time(copy.rt_, i, ev, scheduled, state);
+      return;
     }
+    time = rtt.update_time_not_before(copy.rt_, i, ev, time, state, prev);
+    prev = time;
     if (update != nullptr) {
       pred = delay_propagation{
           time, update->has_time()
@@ -952,7 +950,6 @@ bool update_duplicated_run(source_idx_t const src,
     } else if (pred.has_value()) {
       pred->pred_time_ = time;
     }
-    rtt.update_time(copy.rt_, i, ev, time, state);
   };
   auto const has_time = [](gtfsrt::TripUpdate_StopTimeEvent const& ev) {
     return ev.has_time() || ev.has_delay();

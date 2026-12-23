@@ -828,9 +828,18 @@ TEST(rt, early_departure_does_not_move_no_data_terminal_arrival) {
     EXPECT_EQ(local(21h + 30min), fr[2].time(kDep)) << t1_first;
 
     // Once the feed no longer lists the arrival, it was passed.
-    apply(tt, rtt,
-          {{.trip_id_ = "T1", .stops_ = {{.stop_id_ = "unknown"}}}, t2});
-    EXPECT_EQ(local(21h + 25min), block(tt, rtt)[2].time(kDep)) << t1_first;
+    auto const passed =
+        trip_update{.trip_id_ = "T1", .stops_ = {{.stop_id_ = "unknown"}}};
+    for (auto const passed_first : {true, false}) {
+      auto next = rtt;
+      apply(tt, next, passed_first ? std::vector{passed, t2}
+                                   : std::vector{t2, passed});
+      auto const terminal = block(tt, next)[2];
+      EXPECT_EQ(local(21h + 25min), terminal.time(kDep))
+          << t1_first << passed_first;
+      EXPECT_EQ(rt_data_state::kPredicted, terminal.data_state(kDep))
+          << t1_first << passed_first;
+    }
   }
 }
 

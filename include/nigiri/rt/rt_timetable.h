@@ -29,6 +29,18 @@ enum class rt_data_state : std::uint8_t {
   kPredicted
 };
 
+// An event as the feed reports it. The event times shown can be later: an event
+// is never before the one ahead of it. Keeping what was reported lets it go
+// back once the event that held it changes.
+struct reported_event {
+  delta_t time_;
+  rt_data_state state_;
+
+  // The feed lists the event as NO_DATA: unlike an event it does not list, it
+  // is still ahead of the vehicle.
+  bool no_data_;
+};
+
 // If set, the bitfield has to be looked up in the RT timetable.
 constexpr auto const kRtBitfieldFlag = std::uint32_t{0x8000'0000U};
 
@@ -127,15 +139,38 @@ struct rt_timetable {
                    unixtime_t const new_time,
                    rt_data_state const state = rt_data_state::kPredicted) {
     auto const ev_idx = event_idx(rt_t, stop_idx, ev_type);
-    rt_transport_stop_times_[rt_t][ev_idx] = unix_to_delta(new_time);
+    auto const time = unix_to_delta(new_time);
+    rt_transport_stop_times_[rt_t][ev_idx] = time;
     rt_transport_data_states_[rt_t][ev_idx] = state;
+    rt_transport_reported_[rt_t][ev_idx].time_ = time;
+    rt_transport_reported_[rt_t][ev_idx].state_ = state;
+  }
+
+  // Like update_time, but shows the event at `min` if it is reported earlier.
+  // Returns the time shown.
+  unixtime_t update_time_not_before(rt_transport_idx_t const rt_t,
+                                    stop_idx_t const stop_idx,
+                                    event_type const ev_type,
+                                    unixtime_t const new_time,
+                                    rt_data_state const state,
+                                    std::optional<unixtime_t> const min) {
+    update_time(rt_t, stop_idx, ev_type, new_time, state);
+    if (!min.has_value() || new_time >= *min) {
+      return new_time;
+    }
+    auto const ev_idx = event_idx(rt_t, stop_idx, ev_type);
+    rt_transport_stop_times_[rt_t][ev_idx] = unix_to_delta(*min);
+    rt_transport_data_states_[rt_t][ev_idx] = rt_data_state::kInconsistent;
+    return *min;
   }
 
   void set_data_state(rt_transport_idx_t const rt_t,
                       stop_idx_t const stop_idx,
                       event_type const ev_type,
                       rt_data_state const state) {
-    rt_transport_data_states_[rt_t][event_idx(rt_t, stop_idx, ev_type)] = state;
+    auto const ev_idx = event_idx(rt_t, stop_idx, ev_type);
+    rt_transport_data_states_[rt_t][ev_idx] = state;
+    rt_transport_reported_[rt_t][ev_idx].state_ = state;
   }
 
   rt_data_state data_state(rt_transport_idx_t const rt_t,
@@ -144,17 +179,16 @@ struct rt_timetable {
     return rt_transport_data_states_[rt_t][event_idx(rt_t, stop_idx, ev_type)];
   }
 
-  void set_no_data(rt_transport_idx_t const rt_t,
-                   stop_idx_t const stop_idx,
-                   event_type const ev_type,
-                   bool const no_data) {
-    rt_transport_no_data_[rt_t][event_idx(rt_t, stop_idx, ev_type)] = no_data;
+  reported_event& reported(rt_transport_idx_t const rt_t,
+                           stop_idx_t const stop_idx,
+                           event_type const ev_type) {
+    return rt_transport_reported_[rt_t][event_idx(rt_t, stop_idx, ev_type)];
   }
 
-  bool no_data(rt_transport_idx_t const rt_t,
-               stop_idx_t const stop_idx,
-               event_type const ev_type) const {
-    return rt_transport_no_data_[rt_t][event_idx(rt_t, stop_idx, ev_type)];
+  reported_event const& reported(rt_transport_idx_t const rt_t,
+                                 stop_idx_t const stop_idx,
+                                 event_type const ev_type) const {
+    return rt_transport_reported_[rt_t][event_idx(rt_t, stop_idx, ev_type)];
   }
 
   void update_lbs(timetable const& tt);
@@ -381,9 +415,8 @@ struct rt_timetable {
   // RT transport -> real-time data state for each event (dep, arr, dep, ...)
   vecvec<rt_transport_idx_t, rt_data_state> rt_transport_data_states_;
 
-  // RT transport -> whether the feed lists the event without data (dep, arr,
-  // ...): unlike one it does not list, it is still ahead of the vehicle.
-  vecvec<rt_transport_idx_t, bool> rt_transport_no_data_;
+  // RT transport -> each event as reported (dep, arr, dep, arr, ...)
+  vecvec<rt_transport_idx_t, reported_event> rt_transport_reported_;
 
   // RT transport -> real-time track (dep, arr, dep, arr, ...)
   // - empty if no overwrite exists at all
