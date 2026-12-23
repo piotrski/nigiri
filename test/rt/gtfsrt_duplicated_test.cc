@@ -276,6 +276,19 @@ TEST_F(duplicated_fixture, copy_resets_to_schedule_after_no_data) {
   EXPECT_EQ(at(60), fr[2].time(event_type::kArr));
 }
 
+// A NO_DATA stop is still ahead of the vehicle and keeps its schedule.
+TEST_F(duplicated_fixture, copy_does_not_leave_no_data_stop_early) {
+  gtfsrt_update_buf(tt_, rtt_, source_idx_t{0}, "",
+                    json_to_protobuf(copy_feed("TRIP_1", R"(
+        {"stopSequence": 2, "scheduleRelationship": "NO_DATA"},
+        {"stopSequence": 3, "arrival": {"delay": -2400}})")));
+  auto const [copy, _] = resolve(tt_, rtt_, "TRIP_1~BUS_B");
+  ASSERT_TRUE(copy.is_rt());
+  auto const fr = frun{tt_, &rtt_, copy};
+  EXPECT_EQ(at(30), fr[1].time(event_type::kDep));
+  EXPECT_EQ(at(30), fr[2].time(event_type::kArr));
+}
+
 // The scheduled time of a passed stop does not hold an early copy.
 TEST_F(duplicated_fixture, copy_runs_early_after_passed_stops) {
   gtfsrt_update_buf(tt_, rtt_, source_idx_t{0}, "",

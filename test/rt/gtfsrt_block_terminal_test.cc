@@ -781,3 +781,47 @@ TEST(rt, early_vehicle_passed_stops_follow_later_update) {
   EXPECT_EQ(local(22h + 10min), block(tt, rtt)[5].time(kDep));
   EXPECT_EQ(local(22h + 25min), block(tt, rtt)[6].time(kArr));
 }
+
+// A stop the feed lists without data is still ahead: the vehicle does not leave
+// it before its schedule.
+TEST(rt, early_prediction_does_not_move_stop_with_no_data) {
+  auto const tt = load_block_timetable();
+  auto rtt = rt::create_rt_timetable(tt, kDay);
+
+  auto msg = to_msg(
+      {{.trip_id_ = "T3",
+        .stops_ = {{.stop_id_ = "C"}, {.stop_id_ = "B", .arr_ = 22h + 8min}}}});
+  msg.mutable_entity(0)
+      ->mutable_trip_update()
+      ->mutable_stop_time_update(0)
+      ->set_schedule_relationship(
+          transit_realtime::
+              TripUpdate_StopTimeUpdate_ScheduleRelationship_NO_DATA);
+  rt::gtfsrt_update_msg(tt, rtt, source_idx_t{0}, "ZTP", msg);
+
+  auto const fr = block(tt, rtt);
+  EXPECT_EQ(local(22h + 10min), fr[5].time(kDep));
+  EXPECT_EQ(rt_data_state::kNoRtData, fr[5].data_state(kDep));
+  EXPECT_EQ(local(22h + 10min), fr[6].time(kArr));
+}
+
+// The terminal's arrival belongs to the previous trip of the block.
+TEST(rt, early_vehicle_reports_moved_terminal_arrival) {
+  auto const tt = load_block_timetable();
+  auto rtt = rt::create_rt_timetable(tt, kDay);
+  auto arrival_delay = std::optional<duration_t>{};
+  rtt.set_change_callback(
+      [&](transport, stop_idx_t const stop, event_type const ev,
+          std::optional<location_idx_t>, std::optional<bool>,
+          std::optional<duration_t> const delay) {
+        if (stop == 2U && ev == kArr) {
+          arrival_delay = delay;
+        }
+      });
+  apply(
+      tt, rtt,
+      {{.trip_id_ = "T2", .stops_ = {{.stop_id_ = "B", .dep_ = 21h + 25min}}}});
+
+  EXPECT_EQ(local(21h + 25min), block(tt, rtt)[2].time(kArr));
+  EXPECT_EQ(std::optional{duration_t{-5}}, arrival_delay);
+}
