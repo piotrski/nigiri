@@ -1,6 +1,7 @@
 #include "nigiri/rt/gtfsrt_update.h"
 
 #include <algorithm>
+#include <limits>
 #include <string_view>
 #include <tuple>
 #include <vector>
@@ -189,19 +190,94 @@ void reset_to_schedule(timetable const& tt,
   rtt.dispatch_delay(r, stop_idx, ev_type, 0_minutes);
 }
 
-unixtime_t fallback_pred(rt_timetable const& rtt,
-                         run const& r,
-                         std::optional<delay_propagation> const pred,
-                         stop_idx_t const stop_idx,
-                         event_type const ev_type) {
+// The earliest time the next event can have: that of the event before it
+// (`ev_type` at this or the previous stop), if it has real-time information.
+// Feeds that only list the stops ahead leave the passed ones on schedule, and
+// a schedule does not hold a vehicle that runs early.
+std::optional<unixtime_t> fallback_pred(
+    rt_timetable const& rtt,
+    run const& r,
+    std::optional<delay_propagation> const pred,
+    stop_idx_t const stop_idx,
+    event_type const ev_type) {
   if (pred.has_value()) {
     return pred->pred_time_;
   }
   if (stop_idx == rtt.active_stops(r.rt_).from_) {
-    return unixtime_t{0_minutes};
+    return std::nullopt;
   }
-  return rtt.unix_event_time(
-      r.rt_, ev_type == event_type::kDep ? stop_idx - 1U : stop_idx, ev_type);
+  auto const prev_stop = static_cast<stop_idx_t>(
+      ev_type == event_type::kDep ? stop_idx - 1U : stop_idx);
+  if (rtt.data_state(r.rt_, prev_stop, ev_type) == rt_data_state::kNoRtData) {
+    return std::nullopt;
+  }
+  return rtt.unix_event_time(r.rt_, prev_stop, ev_type);
+}
+
+// Makes the times of a run non-decreasing. Events with real-time information
+// hold all later events. Events without give way: they run to schedule, but
+// not before the last and not after the next event with information.
+void restore_chronology(timetable const& tt, rt_timetable& rtt, run const& r) {
+  auto const active = rtt.active_stops(r.rt_);
+  if (active.size() < 2) {
+    return;
+  }
+  auto times = rtt.rt_transport_stop_times_[r.rt_];
+  auto const from = active.from_ * 2U;
+  auto const to = active.to_ * 2U - 2U;
+  auto const stop_of = [](std::size_t const i) {
+    return static_cast<stop_idx_t>((i + 1U) / 2U);
+  };
+  auto const type_of = [](std::size_t const i) {
+    return i % 2U == 0U ? event_type::kDep : event_type::kArr;
+  };
+  auto const has_data = [&](std::size_t const i) {
+    return rtt.data_state(r.rt_, stop_of(i), type_of(i)) !=
+           rt_data_state::kNoRtData;
+  };
+  auto const set = [&](std::size_t const i, delta_t const t) {
+    if (times[i] == t) {
+      return;
+    }
+    times[i] = t;
+    auto const time = rtt.base_day_ + duration_t{t};
+    auto const static_time =
+        r.is_scheduled() ? tt.event_time(r.t_, stop_of(i), type_of(i)) : time;
+    rtt.dispatch_delay(r, stop_of(i), type_of(i), time - static_time);
+  };
+
+  // Next event with information, from the back.
+  auto upper = std::vector<delta_t>(to - from);
+  auto next = std::numeric_limits<delta_t>::max();
+  for (auto i = to; i != from; --i) {
+    if (has_data(i - 1U)) {
+      next = times[i - 1U];
+    }
+    upper[i - 1U - from] = next;
+  }
+
+  auto lower = std::numeric_limits<delta_t>::min();
+  for (auto i = from; i != to; ++i) {
+    if (has_data(i)) {
+      if (times[i] < lower) {
+        set(i, lower);
+        rtt.set_data_state(r.rt_, stop_of(i), type_of(i),
+                           rt_data_state::kInconsistent);
+      }
+      lower = times[i];
+    } else {
+      auto const scheduled =
+          r.is_scheduled()
+              ? rtt.unix_to_delta(tt.event_time(r.t_, stop_of(i), type_of(i)))
+              : times[i];
+      auto const time = std::min(scheduled, upper[i - from]);
+      set(i, std::max(time, lower));
+      if (scheduled < lower) {
+        rtt.set_data_state(r.rt_, stop_of(i), type_of(i),
+                           rt_data_state::kInconsistent);
+      }
+    }
+  }
 }
 
 bool is_added(gtfsrt::TripDescriptor_ScheduleRelationship const sr) {
@@ -560,25 +636,7 @@ bool update_run(source_idx_t const src,
     }
   }
 
-  auto pred_time = std::numeric_limits<delta_t>::min();
-  auto const active = rtt.active_stops(r.rt_);
-  auto times = rtt.rt_transport_stop_times_[r.rt_];
-  for (auto i = active.from_ * 2U; i + 2U < active.to_ * 2U; ++i) {
-    auto& curr = times[i];
-    if (curr < pred_time) {
-      curr = pred_time;
-
-      auto const stop = static_cast<stop_idx_t>((i + 1U) / 2U);
-      auto const ev_type = i % 2U == 0U ? event_type::kDep : event_type::kArr;
-      auto const curr_unix_time = rtt.base_day_ + duration_t{curr};
-      auto const static_time = r.is_scheduled()
-                                   ? tt.event_time(r.t_, stop, ev_type)
-                                   : curr_unix_time;
-      rtt.dispatch_delay(r, stop, ev_type, curr_unix_time - static_time);
-      rtt.set_data_state(r.rt_, stop, ev_type, rt_data_state::kInconsistent);
-    }
-    pred_time = curr;
-  }
+  restore_chronology(tt, rtt, r);
 
   auto const n_not_cancelled_stops = utl::count_if(
       rtt.rt_transport_location_seq_[r.rt_],
@@ -859,9 +917,14 @@ bool update_duplicated_run(source_idx_t const src,
       time = scheduled;
       state = rt_data_state::kNoRtData;
     }
-    if (prev.has_value() && time < *prev) {
-      time = *prev;
-      state = rt_data_state::kInconsistent;
+    if (state == rt_data_state::kNoRtData) {
+      time = scheduled;
+    } else {
+      if (prev.has_value() && time < *prev) {
+        time = *prev;
+        state = rt_data_state::kInconsistent;
+      }
+      prev = time;
     }
     if (update != nullptr) {
       pred = delay_propagation{
@@ -872,7 +935,6 @@ bool update_duplicated_run(source_idx_t const src,
       pred->pred_time_ = time;
     }
     rtt.update_time(copy.rt_, i, ev, time, state);
-    prev = time;
   };
   auto const has_time = [](gtfsrt::TripUpdate_StopTimeEvent const& ev) {
     return ev.has_time() || ev.has_delay();
@@ -905,6 +967,7 @@ bool update_duplicated_run(source_idx_t const src,
       set(i, event_type::kDep, dep);
     }
   }
+  restore_chronology(tt, rtt, copy);
   return true;
 }
 
